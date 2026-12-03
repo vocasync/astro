@@ -5,50 +5,42 @@ on:
     tags:
       - 'v*'
 
+# Nothing gets an npm identity by default. Only the `publish` job, which runs
+# no project or dependency code, may request the OIDC token.
 permissions:
-  id-token: write
   contents: read
 
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.meta.outputs.name }}
+      version: ${{ steps.meta.outputs.version }}
+      dist_tag: ${{ steps.meta.outputs.dist_tag }}
+      tarball: ${{ steps.pack.outputs.tarball }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
         with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
+          fetch-depth: 0
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
 
-      - name: Install dependencies
-        run: bun install
-
-      - name: Lint
-        run: bun run check
-
-      - name: Typecheck
-        run: bun run check:types
-
-
-      - name: Test
-        run: bun test
-
-      - name: Build
-        run: bun run build
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
 
       # A prerelease tag (v2.0.0-beta.1) must NOT land on the `latest` dist-tag:
       # npm defaults to `latest`, which would hand every `npm i @vocasync/astro`
       # a beta. Derive the tag from the version and publish explicitly.
-      - name: Resolve npm dist-tag
-        id: disttag
+      - name: Resolve version and npm dist-tag
+        id: meta
         run: |
+          NAME="$(node -p "require('./package.json').name")"
           VERSION="$(node -p "require('./package.json').version")"
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           if [ "$VERSION" != "$TAG_VERSION" ]; then
@@ -59,11 +51,95 @@ jobs:
             *-*) DIST_TAG="next" ;;
             *)   DIST_TAG="latest" ;;
           esac
+          echo "name=$NAME"         >> "$GITHUB_OUTPUT"
           echo "version=$VERSION"   >> "$GITHUB_OUTPUT"
           echo "dist_tag=$DIST_TAG" >> "$GITHUB_OUTPUT"
-          echo "Publishing $VERSION to dist-tag '$DIST_TAG'."
+          echo "Publishing $NAME@$VERSION to dist-tag '$DIST_TAG'."
 
-      - name: Publish to npm
-        run: npm publish --access public --provenance --tag "${{ steps.disttag.outputs.dist_tag }}"
+      - name: Tagged commit is on main
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "::error::tagged commit ${GITHUB_SHA} is not an ancestor of origin/main."
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Lint
+        run: bun run check
+
+      - name: Typecheck
+        run: bun run check:types
+
+      - name: Test
+        run: bun test
+
+      - name: Build
+        run: bun run build
+
+      # `--ignore-scripts` skips `prepublishOnly`; the build above already ran.
+      - name: Pack
+        id: pack
+        run: |
+          mkdir -p dist-pack
+          TARBALL="$(npm pack --ignore-scripts --pack-destination dist-pack | tail -n 1)"
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: dist-pack/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    # Only `v*` tags may deploy to this environment (set in the repo settings),
+    # and the npm trusted publisher is bound to it.
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing (OIDC); provenance is automatic
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      # Trusted publishing needs npm >= 11.5.1; `npm stage publish` needs npm 12.
+      - name: Install npm 12
+        run: npm install --global --ignore-scripts npm@12
+
+      - name: Download package
+        uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: dist-pack
+
+      # A re-run after the version reached npm is skipped, not failed.
+      - name: Already on npm?
+        id: published
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NAME: ${{ needs.build.outputs.name }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          if npm view "${NAME}@${VERSION}" version >/dev/null 2>&1; then
+            echo "${NAME}@${VERSION} is already on npm; nothing to publish."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Staged: the release waits on npmjs.com until the owner approves it with
+      # 2FA (`npm stage approve`), so a CI run alone can never make it public.
+      # Only the tarball built and tested above is published; nothing here
+      # installs or runs project code.
+      - name: Stage for publishing
+        if: steps.published.outputs.skip != 'true'
+        env:
+          TARBALL: dist-pack/${{ needs.build.outputs.tarball }}
+          DIST_TAG: ${{ needs.build.outputs.dist_tag }}
+        run: npm stage publish "${TARBALL}" --access public --tag "${DIST_TAG}" --ignore-scripts

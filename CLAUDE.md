@@ -65,9 +65,14 @@ git tag vX.Y.Z && git push && git push --tags
 ```
 
 - Bump `package.json` — the tag alone does not propagate the version.
-- `.github/workflows/publish.yml` triggers on `v*` tags: it lints, typechecks, tests,
-  builds, and `npm publish --provenance` (OIDC trusted publisher; `NPM_TOKEN` secret).
-  A red lint/typecheck/test blocks the publish.
+- `.github/workflows/publish.yml` triggers on `v*` tags. A `build` job (no npm
+  identity) checks the tag matches `package.json` and is on `main`, lints, typechecks,
+  tests, builds and packs the tarball. A `publish` job in the `npm` environment (only
+  `v*` tags may deploy to it) gets the OIDC token, installs nothing from the project and
+  runs `npm stage publish` on that tarball (npm trusted publishing, staged; provenance
+  is automatic; there is no `NPM_TOKEN`). A red lint/typecheck/test blocks the publish.
+- A staged release is not public until the owner approves it with 2FA:
+  `npm stage approve <id>` (the id is in the publish job's log).
 - Pre-1.0: breaking changes (e.g. the `audio-map` schema version) bump the **minor**.
 - **Never** force-push or rewrite history; failed CI runs and dead tags stay as a record.
 
