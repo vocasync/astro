@@ -140,6 +140,8 @@ jobs:
       - name: Stage for publishing
         if: steps.published.outputs.skip != 'true'
         env:
-          TARBALL: dist-pack/${{ needs.build.outputs.tarball }}
+          # `./` makes npm read it as a local file; `dist-pack/x.tgz` alone is
+          # GitHub shorthand (owner/repo), which npm 12 refuses to fetch.
+          TARBALL: ./dist-pack/${{ needs.build.outputs.tarball }}
           DIST_TAG: ${{ needs.build.outputs.dist_tag }}
         run: npm stage publish "${TARBALL}" --access public --tag "${DIST_TAG}" --ignore-scripts
